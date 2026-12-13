@@ -1045,6 +1045,58 @@ loader.load(
 )
 
 /* =========================================================
+   PORTRAIT FIT  (phones)
+   ---------------------------------------------------------
+   The Blender cameras are framed for a wide screen. Three.js
+   keeps the vertical FOV, so on a tall phone screen the sides
+   get cut and the model looks huge and cropped. When the
+   screen is narrower than PORTRAIT_FIT.aspect, widen the FOV
+   so the shot keeps the width it would have at that aspect.
+   Tune: PORTRAIT_FIT.aspect (higher = more zoomed out)
+   Debug in the URL: ?fit=1.2
+========================================================= */
+
+const PORTRAIT_FIT = {
+    aspect: 1.2,
+    center: 1.0, // 1 = model centred left/right on phones, 0 = as framed in Blender
+}
+
+{
+    const f = parseFloat(
+        new URLSearchParams(location.search).get("fit")
+    )
+    if (!isNaN(f)) PORTRAIT_FIT.aspect = f
+}
+
+function fitFov(fov) {
+    const aspect = renderCamera.aspect
+    if (aspect >= PORTRAIT_FIT.aspect) return fov
+    const half = THREE.MathUtils.degToRad(fov) / 2
+    const wider = Math.atan(
+        Math.tan(half) * (PORTRAIT_FIT.aspect / aspect)
+    )
+    return THREE.MathUtils.radToDeg(wider * 2)
+}
+
+const _centerV = new THREE.Vector3()
+
+// slide the shot sideways so the model sits in the middle
+// of a tall screen (runs every frame, just before render)
+function centerOnPortrait() {
+    renderCamera.updateProjectionMatrix()
+    if (renderCamera.aspect >= PORTRAIT_FIT.aspect) return
+    if (!intro.focus || cameraStates.length === 0) return
+    renderCamera.updateMatrixWorld()
+    _centerV.copy(intro.focus).project(renderCamera)
+    if (_centerV.z > 1) return // behind the camera
+    renderCamera.projectionMatrix.elements[8] +=
+        _centerV.x * PORTRAIT_FIT.center
+    renderCamera.projectionMatrixInverse
+        .copy(renderCamera.projectionMatrix)
+        .invert()
+}
+
+/* =========================================================
    CAMERA INTERPOLATION
    DO NOT CHANGE
 ========================================================= */
@@ -1116,12 +1168,13 @@ function updateCamera(
        CAMERA PROPERTIES
     ------------------------------------------------- */
 
-    renderCamera.fov =
+    renderCamera.fov = fitFov(
         THREE.MathUtils.lerp(
             current.fov,
             next.fov,
             t
         )
+    )
 
     renderCamera.near =
         THREE.MathUtils.lerp(
@@ -1211,6 +1264,9 @@ function handleResize() {
         width / height
 
     renderCamera.updateProjectionMatrix()
+
+    // re-fit the FOV for the new screen shape
+    updateCamera(scrollProgress)
 }
 
 window.addEventListener(
@@ -1251,6 +1307,8 @@ function animate() {
             applyIntro(0)
         }
     }
+
+    centerOnPortrait()
 
     renderer.render(
         scene,
