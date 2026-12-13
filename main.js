@@ -275,16 +275,17 @@ const HOVER = {
     enabled:
         new URLSearchParams(location.search).get("hover") !== "off",
 
-    radius: 0.127, // brush size
+    radius: 0.1, // brush size
     grow: 0.35, // seconds to tear open
     hold: 0.6, // seconds it stays open after the cursor leaves the spot
     heal: 0.9, // seconds to heal back
     spacing: 0.03, // distance between brush stamps along a stroke
     keep: false, // true = never heals (paint mode)
+    opacity: 0.55, // how strongly the paper covers the material (1 = solid)
 
-    leadWidth: 0.018, // pink rim
-    checkerWidth: 0.027, // finish-line checker
-    trailWidth: 0.015, // charcoal band, then the halftone
+    leadWidth: 0.014, // pink rim
+    checkerWidth: 0.02, // finish-line checker
+    trailWidth: 0.012, // charcoal band, then the halftone
     edgeRoughness: 0.027,
     tearFrequency: 16.5,
     shadowWidth: 0.0106,
@@ -310,6 +311,8 @@ const paperUniforms = {
     uHovOn: { value: 0 },
     uHovW: { value: new THREE.Vector4() },
     uHovE: { value: new THREE.Vector2(0, 1) },
+    uHovMix: { value: HOVER.opacity },
+    uDaudExposure: { value: renderer.toneMappingExposure },
 
     // shared look
     uPaperCheck: { value: PAPER.checkerSize },
@@ -368,6 +371,7 @@ const PAPER_FRAG_HEAD = `
     uniform float uHovOn;
     uniform vec4 uHovW;
     uniform vec2 uHovE;
+    uniform float uHovMix;
     uniform float uPaperCheck, uPaperCore, uPaperLit, uPaperShadow, uPaperDpr;
     uniform vec3 uPaperPink, uPaperChar, uPaperWhite;
 
@@ -469,8 +473,8 @@ const PAPER_FRAG_END = `
             float hShade;
             vec4 hl = paperLayers( hf, uHovW, uHovE, hShade );
             if ( hl.a > 2.5 ) hl.rgb = paperCore();
-            if ( hl.a >= 0.0 ) gl_FragColor = vec4( paperLit( hl.rgb, normal ), 1.0 );
-            gl_FragColor.rgb *= 1.0 - uPaperShadow * hShade;
+            if ( hl.a >= 0.0 ) gl_FragColor = vec4( mix( gl_FragColor.rgb, paperLit( hl.rgb, normal ), uHovMix ), 1.0 );
+            gl_FragColor.rgb *= 1.0 - uPaperShadow * hShade * uHovMix;
         }
     }
 `
@@ -556,7 +560,14 @@ function updateHover() {
             hover.meshes,
             false
         )[0]
-        if (hit) addHoverStamp(hit.point, now)
+        if (hit) {
+            addHoverStamp(hit.point, now)
+            stirLiquid(hover.pointer.x, hover.pointer.y, hover.dt || 0.016)
+        } else {
+            stopStirring()
+        }
+    } else {
+        stopStirring()
     }
 
     const R = HOVER.radius * hover.scale
@@ -587,6 +598,252 @@ function updateHover() {
     paperUniforms.uHovOn.value = hover.stamps.length > 0 ? 1 : 0
 }
 
+/* =========================================================
+   LIQUID SWIRL  (on the mannequin only)
+   ---------------------------------------------------------
+   Like Framer's "Fluid Image": moving the cursor over the
+   mannequin stirs a small fluid, and the rendered mannequin
+   is smeared and swirled along it, with a trail that fades.
+
+   How: the 3D scene renders into a texture (sceneTarget),
+   a low-res velocity field is updated each frame (stirred
+   only while the cursor is on the body), and a full-screen
+   pass draws the scene texture displaced by that field.
+   The canvas is transparent, so only the mannequin moves.
+
+   Tuning: LIQUID below.  Debug in the URL:  ?liquid=off
+========================================================= */
+
+const LIQUID = {
+    enabled:
+        new URLSearchParams(location.search).get("liquid") !== "off",
+
+    strength: 0.035, // how far pixels get pushed (seconds of flow)
+    maxShift: 0.06, // cap on the push, share of the screen
+    radius: 0.07, // size of the stir around the cursor, share of screen height
+    force: 1.0, // how hard the cursor stirs
+    swirl: 1.6, // how much the flow curls into eddies (0 = straight smears)
+    persistence: 0.94, // how long the trail lasts (per frame at 60fps, 0–1)
+    resolution: 160, // fluid grid height in cells (higher = finer, slower)
+}
+
+// every material draws into this, then the liquid pass puts
+// it on screen. Materials do their own tone mapping + sRGB
+// (see applyRevealShader), so the colours are unchanged.
+const sceneTarget = new THREE.WebGLRenderTarget(1, 1, {
+    samples: 4,
+})
+
+const _fsGeo = new THREE.PlaneGeometry(2, 2)
+const _fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
+const _fsVert = `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4( position.xy, 0.0, 1.0 ); }
+`
+
+function makeVelTarget() {
+    return new THREE.WebGLRenderTarget(1, 1, {
+        type: THREE.HalfFloatType,
+        depthBuffer: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        wrapS: THREE.ClampToEdgeWrapping,
+        wrapT: THREE.ClampToEdgeWrapping,
+    })
+}
+
+const liquid = {
+    read: makeVelTarget(),
+    write: makeVelTarget(),
+    mouse: new THREE.Vector2(0.5, 0.5),
+    prevMouse: null,
+    mouseVel: new THREE.Vector2(),
+    lastStir: -1e6,
+    time: 0,
+}
+
+const simMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+        uVel: { value: null },
+        uMouse: { value: liquid.mouse },
+        uMouseVel: { value: liquid.mouseVel },
+        uDt: { value: 0 },
+        uDecay: { value: 1 },
+        uRadius: { value: LIQUID.radius },
+        uAspect: { value: 1 },
+        uSwirl: { value: LIQUID.swirl },
+        uTime: { value: 0 },
+    },
+    vertexShader: _fsVert,
+    fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D uVel;
+        uniform vec2 uMouse, uMouseVel;
+        uniform float uDt, uDecay, uRadius, uAspect, uSwirl, uTime;
+
+        float lh( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+        float ln( vec2 p ) {
+            vec2 i = floor( p ), f = fract( p );
+            f = f * f * ( 3.0 - 2.0 * f );
+            return mix( mix( lh( i ), lh( i + vec2( 1, 0 ) ), f.x ),
+                        mix( lh( i + vec2( 0, 1 ) ), lh( i + vec2( 1, 1 ) ), f.x ), f.y );
+        }
+
+        void main() {
+            // carry the flow along itself
+            vec2 v = texture2D( uVel, vUv ).xy;
+            vec2 nv = texture2D( uVel, vUv - v * uDt ).xy * uDecay;
+
+            // turn it a little, differently in each area,
+            // so it curls into eddies instead of straight smears
+            float a = ( ln( vUv * vec2( uAspect, 1.0 ) * 5.0 + uTime * 0.25 ) - 0.5 ) * uSwirl * uDt * 12.0;
+            float c = cos( a ), s = sin( a );
+            nv = mat2( c, s, -s, c ) * nv;
+
+            // stir around the cursor
+            vec2 d = vUv - uMouse;
+            d.x *= uAspect;
+            nv += uMouseVel * exp( -dot( d, d ) / ( uRadius * uRadius ) );
+
+            gl_FragColor = vec4( nv, 0.0, 1.0 );
+        }
+    `,
+    depthTest: false,
+    depthWrite: false,
+})
+
+const compositeMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+        uScene: { value: sceneTarget.texture },
+        uVel: { value: null },
+        uStrength: { value: LIQUID.strength },
+        uMax: { value: LIQUID.maxShift },
+        uOn: { value: 0 },
+    },
+    vertexShader: _fsVert,
+    fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D uScene, uVel;
+        uniform float uStrength, uMax, uOn;
+        void main() {
+            vec2 shift = vec2( 0.0 );
+            if ( uOn > 0.5 ) {
+                shift = texture2D( uVel, vUv ).xy * uStrength;
+                float l = length( shift );
+                if ( l > uMax ) shift *= uMax / l;
+            }
+            // already tone mapped + sRGB, premultiplied: pass straight through
+            gl_FragColor = texture2D( uScene, vUv - shift );
+        }
+    `,
+    blending: THREE.NoBlending,
+    depthTest: false,
+    depthWrite: false,
+})
+
+const simScene = new THREE.Scene()
+simScene.add(new THREE.Mesh(_fsGeo, simMaterial))
+const compositeScene = new THREE.Scene()
+compositeScene.add(new THREE.Mesh(_fsGeo, compositeMaterial))
+
+function resizeLiquid() {
+    const size = renderer.getDrawingBufferSize(new THREE.Vector2())
+    sceneTarget.setSize(size.x, size.y)
+    const aspect = size.x / Math.max(1, size.y)
+    const h = LIQUID.resolution
+    const w = Math.max(1, Math.round(h * aspect))
+    liquid.read.setSize(w, h)
+    liquid.write.setSize(w, h)
+    simMaterial.uniforms.uAspect.value = aspect
+}
+
+// called by updateHover with the cursor (NDC) when it is on the body
+function stirLiquid(ndcX, ndcY, dt) {
+    const x = ndcX * 0.5 + 0.5
+    const y = ndcY * 0.5 + 0.5
+    if (liquid.prevMouse && dt > 0) {
+        // cursor speed in screen widths/heights per second
+        const vx = (x - liquid.prevMouse.x) / dt
+        const vy = (y - liquid.prevMouse.y) / dt
+        liquid.mouseVel.set(vx * LIQUID.force * dt * 6, vy * LIQUID.force * dt * 6)
+    }
+    liquid.prevMouse = { x, y }
+    liquid.mouse.set(x, y)
+    liquid.lastStir = performance.now()
+    liquid.stirred = true
+}
+
+function stopStirring() {
+    liquid.prevMouse = null
+}
+
+// draws the frame: scene into sceneTarget, fluid step, then to screen
+function renderFrame(dt) {
+    renderer.setRenderTarget(sceneTarget)
+    renderer.render(scene, renderCamera)
+
+    // the fluid only runs while it still has motion in it
+    const active =
+        LIQUID.enabled &&
+        performance.now() - liquid.lastStir < 6000
+
+    if (active) {
+        liquid.time += dt
+        const u = simMaterial.uniforms
+        if (!liquid.stirred) liquid.mouseVel.set(0, 0)
+        liquid.stirred = false
+        u.uVel.value = liquid.read.texture
+        u.uDt.value = dt
+        u.uDecay.value = Math.pow(LIQUID.persistence, dt * 60)
+        u.uRadius.value = LIQUID.radius
+        u.uSwirl.value = LIQUID.swirl
+        u.uTime.value = liquid.time
+
+        renderer.setRenderTarget(liquid.write)
+        renderer.render(simScene, _fsCam)
+        const t = liquid.read
+        liquid.read = liquid.write
+        liquid.write = t
+    }
+
+    compositeMaterial.uniforms.uVel.value = liquid.read.texture
+    compositeMaterial.uniforms.uOn.value = active ? 1 : 0
+    compositeMaterial.uniforms.uStrength.value = LIQUID.strength
+    compositeMaterial.uniforms.uMax.value = LIQUID.maxShift
+    renderer.setRenderTarget(null)
+    renderer.render(compositeScene, _fsCam)
+
+    // leave the scene target bound, so shaders compiled at
+    // load time (compileAsync / warm-up) match this setup
+    renderer.setRenderTarget(sceneTarget)
+}
+
+resizeLiquid()
+renderer.setRenderTarget(sceneTarget)
+
+// tone mapping + sRGB done in the material itself, because
+// three.js skips both when drawing into a render target
+const PAPER_FRAG_TONE = `
+    uniform float uDaudExposure;
+    vec3 daudRRT( vec3 v ) {
+        vec3 a = v * ( v + 0.0245786 ) - 0.000090537;
+        vec3 b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+        return a / b;
+    }
+    vec3 daudACES( vec3 color ) {
+        const mat3 inM = mat3( vec3( 0.59719, 0.07600, 0.02840 ), vec3( 0.35458, 0.90834, 0.13383 ), vec3( 0.04823, 0.01566, 0.83777 ) );
+        const mat3 outM = mat3( vec3( 1.60475, -0.10208, -0.00327 ), vec3( -0.53108, 1.10813, -0.07276 ), vec3( -0.07367, -0.00605, 1.07602 ) );
+        color *= uDaudExposure / 0.6;
+        color = inM * color;
+        color = daudRRT( color );
+        color = outM * color;
+        return clamp( color, 0.0, 1.0 );
+    }
+    vec3 daudSRGB( vec3 c ) {
+        return mix( pow( c, vec3( 0.41666 ) ) * 1.055 - vec3( 0.055 ), c * 12.92, vec3( lessThanEqual( c, vec3( 0.0031308 ) ) ) );
+    }
+`
+
 function applyRevealShader(material) {
     material.onBeforeCompile = (shader) => {
         Object.assign(shader.uniforms, paperUniforms)
@@ -601,7 +858,20 @@ function applyRevealShader(material) {
 
         shader.fragmentShader =
             PAPER_FRAG_HEAD +
+            PAPER_FRAG_TONE +
             shader.fragmentShader
+                .replace(
+                    "#include <tonemapping_fragment>",
+                    `#include <tonemapping_fragment>
+                    #ifndef TONE_MAPPING
+                    gl_FragColor.rgb = daudACES( gl_FragColor.rgb );
+                    #endif`
+                )
+                .replace(
+                    "#include <colorspace_fragment>",
+                    `#include <colorspace_fragment>
+                    gl_FragColor.rgb = daudSRGB( gl_FragColor.rgb );`
+                )
                 .replace(
                     "void main() {",
                     "void main() {\n" + PAPER_FRAG_START
@@ -613,7 +883,7 @@ function applyRevealShader(material) {
     }
 
     material.customProgramCacheKey =
-        () => "daud-paper"
+        () => "daud-paper-liquid"
 }
 
 /* ---------------------------------------------------------
@@ -1548,6 +1818,8 @@ function handleResize() {
 
     renderCamera.updateProjectionMatrix()
 
+    resizeLiquid()
+
     // re-fit for the new screen shape
     updateCamera(smoothProgress)
 }
@@ -1612,13 +1884,11 @@ function animate() {
 
     centerOnPortrait()
 
-    /* ---------- hover tear ---------- */
+    /* ---------- hover tear + liquid ---------- */
+    hover.dt = dt
     updateHover()
 
-    renderer.render(
-        scene,
-        renderCamera
-    )
+    renderFrame(dt)
 }
 
 animate()
