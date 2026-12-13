@@ -270,11 +270,291 @@ if (introSkip) {
     setRevealComplete()
 }
 
+/* =========================================================
+   HOVER: MIXED-MEDIA TEAR  (after the intro)
+   ---------------------------------------------------------
+   Wherever the cursor touches the mannequin, its surface
+   tears open into layered paper: a pink rim, a charcoal /
+   white finish-line checker, a charcoal band, and a pink
+   halftone in the middle. Each spot holds while the cursor
+   stays, then heals back to the real material.
+
+   The canvas sits behind Framer and ignores the mouse, so
+   Framer forwards the pointer:
+     Framer → 3D:  daud3d:pointer {x, y}  (0–1 inside the embed)
+                   daud3d:pointerleave
+   Opened directly (not in an iframe) it listens to the mouse
+   itself.
+
+   Sizes are in "prototype units" (the mannequin is ~3.3 tall)
+   and get scaled to the real model when it loads.
+   Debug in the URL:  ?hover=off
+========================================================= */
+
+const HOVER = {
+    enabled:
+        new URLSearchParams(location.search).get("hover") !== "off",
+
+    radius: 0.42, // brush size
+    grow: 0.35, // seconds to tear open
+    hold: 0.6, // seconds it stays open after the cursor leaves the spot
+    heal: 0.9, // seconds to heal back
+    spacing: 0.1, // distance between brush stamps along a stroke
+    keep: false, // true = never heals (paint mode)
+
+    leadWidth: 0.06, // pink rim
+    checkerWidth: 0.09, // finish-line checker band
+    trailWidth: 0.05, // charcoal band
+    edgeRoughness: 0.09,
+    tearFrequency: 5,
+    checkerSize: 14, // CSS pixels, flat on screen like a collage
+    core: "halftone", // centre layer: halftone | lanes | pink | white
+    shading: 0.55, // how much light shows on the paper (0 = flat)
+    shadow: 0.35, // shadow each paper layer casts on the one below
+
+    pink: "#F3AFD0",
+    charcoal: "#303030",
+    white: "#FFFFFF",
+
+    modelHeight: 3.3, // height of the prototype figure, for scaling
+}
+
+const HOVER_MAX = 24 // stamps alive at once (shader array size)
+
+const hoverPoints = []
+for (let i = 0; i < HOVER_MAX; i++) {
+    hoverPoints.push(new THREE.Vector4(0, 0, 0, -1e6))
+}
+
+const hoverUniforms = {
+    uHovPts: { value: hoverPoints },
+    uHovOn: { value: 0 },
+    uHovW1: { value: 0 },
+    uHovW2: { value: 0 },
+    uHovW3: { value: 0 },
+    uHovAmp: { value: 0 },
+    uHovFreq: { value: 1 },
+    uHovShadowW: { value: 0 },
+    uHovCheck: { value: HOVER.checkerSize },
+    uHovCore: {
+        value: ["halftone", "lanes", "pink", "white"].indexOf(HOVER.core),
+    },
+    uHovLit: { value: HOVER.shading },
+    uHovShadow: { value: HOVER.shadow },
+    uHovDpr: { value: 1 },
+    uHovPink: { value: toOutputColor(HOVER.pink) },
+    uHovChar: { value: toOutputColor(HOVER.charcoal) },
+    uHovWhite: { value: toOutputColor(HOVER.white) },
+}
+
+// set once the model is loaded, from its real height
+function setHoverScale(modelHeight) {
+    const k = modelHeight / HOVER.modelHeight
+    hover.scale = k
+    hoverUniforms.uHovW1.value = HOVER.leadWidth * k
+    hoverUniforms.uHovW2.value = HOVER.checkerWidth * k
+    hoverUniforms.uHovW3.value = HOVER.trailWidth * k
+    hoverUniforms.uHovAmp.value = HOVER.edgeRoughness * k
+    hoverUniforms.uHovFreq.value = HOVER.tearFrequency / k
+    hoverUniforms.uHovShadowW.value = 0.035 * k
+}
+
+const HOVER_FRAG_HEAD = `
+    uniform vec4 uHovPts[ ${HOVER_MAX} ];
+    uniform float uHovOn, uHovW1, uHovW2, uHovW3, uHovAmp, uHovFreq, uHovShadowW;
+    uniform float uHovCheck, uHovCore, uHovLit, uHovShadow, uHovDpr;
+    uniform vec3 uHovPink, uHovChar, uHovWhite;
+
+    float hovFbm( vec3 p ) {
+        float v = 0.0, a = 0.5;
+        for ( int i = 0; i < 4; i++ ) { v += a * revealNoise( p ); p = p * 2.07 + 11.3; a *= 0.5; }
+        return v;
+    }
+    // ragged paper edge, different for each layer (k)
+    float hovEdge( float k ) {
+        vec3 p = vRevealWorld * uHovFreq;
+        return ( hovFbm( p + k * 5.37 ) - 0.5 ) * 2.0 * uHovAmp
+             + ( revealNoise( p * 7.0 + k * 2.1 ) - 0.5 ) * 0.35 * uHovAmp;
+    }
+`
+
+// runs at the very end, after tone mapping + sRGB, so the
+// colours land exactly on the brand hex values
+const HOVER_FRAG_BODY = `
+    if ( uHovOn > 0.5 ) {
+        float hf = -1e6;
+        for ( int i = 0; i < ${HOVER_MAX}; i++ ) {
+            vec4 q = uHovPts[ i ];
+            hf = max( hf, q.w - distance( vRevealWorld, q.xyz ) );
+        }
+        if ( hf > -( uHovW1 + uHovW2 + uHovW3 + uHovAmp * 2.0 + uHovShadowW ) ) {
+            float e0 = hf + hovEdge( 1.0 );
+            float e1 = hf + hovEdge( 2.0 ) - uHovW1;
+            float e2 = hf + hovEdge( 3.0 ) - uHovW1 - uHovW2;
+            float e3 = hf + hovEdge( 4.0 ) - uHovW1 - uHovW2 - uHovW3;
+
+            vec2 sp = gl_FragCoord.xy / uHovDpr;
+            vec2 cc = floor( sp / uHovCheck );
+            vec3 chk = mod( cc.x + cc.y, 2.0 ) < 1.0 ? uHovChar : uHovWhite;
+
+            vec3 core;
+            if ( uHovCore < 0.5 ) {
+                vec2 g = mod( sp, 9.0 ) - 4.5;
+                core = length( g ) < 3.0 ? uHovPink : uHovChar;
+            } else if ( uHovCore < 1.5 ) {
+                core = mod( vRevealWorld.y * 28.0 / ( uHovW1 / 0.06 ), 2.0 ) < 0.35 ? uHovWhite : uHovPink;
+            } else if ( uHovCore < 2.5 ) {
+                core = uHovPink;
+            } else {
+                core = uHovWhite;
+            }
+
+            vec3 pc = vec3( 0.0 );
+            float top = -1.0;
+            if ( e0 > 0.0 ) { pc = uHovPink; top = 0.0; }
+            if ( e1 > 0.0 ) { pc = chk; top = 1.0; }
+            if ( e2 > 0.0 ) { pc = uHovChar; top = 2.0; }
+            if ( e3 > 0.0 ) { pc = core; top = 3.0; }
+
+            float hs = 0.0;
+            if ( top < 0.0 ) hs = max( hs, 1.0 - smoothstep( 0.0, uHovShadowW, -e0 ) );
+            if ( top < 1.0 ) hs = max( hs, 1.0 - smoothstep( 0.0, uHovShadowW, -e1 ) );
+            if ( top < 2.0 ) hs = max( hs, 1.0 - smoothstep( 0.0, uHovShadowW, -e2 ) );
+            if ( top < 3.0 ) hs = max( hs, 1.0 - smoothstep( 0.0, uHovShadowW, -e3 ) );
+
+            if ( top >= 0.0 ) {
+                float l = 0.55 + 0.6 * max( dot( normal, normalize( vec3( 0.4, 0.6, 0.8 ) ) ), 0.0 );
+                gl_FragColor = vec4( pc * mix( 1.0, l, uHovLit ), 1.0 );
+            }
+            gl_FragColor.rgb *= 1.0 - uHovShadow * hs;
+        }
+    }
+`
+
+const hover = {
+    scale: 1,
+    meshes: [],
+    stamps: [],
+    pointer: null, // latest pointer in NDC, or null when away
+    pointerDirty: false,
+    raycaster: new THREE.Raycaster(),
+    ndc: new THREE.Vector2(),
+}
+
+function setHoverPointer(x01, y01) {
+    if (!HOVER.enabled) return
+    hover.pointer = { x: x01 * 2 - 1, y: -(y01 * 2 - 1) }
+    hover.pointerDirty = true
+}
+
+function clearHoverPointer() {
+    hover.pointer = null
+}
+
+window.addEventListener("message", (event) => {
+    const data = event.data
+    if (!data || typeof data.type !== "string") return
+    if (
+        data.type === "daud3d:pointer" &&
+        typeof data.x === "number" &&
+        typeof data.y === "number"
+    ) {
+        setHoverPointer(data.x, data.y)
+    }
+    if (data.type === "daud3d:pointerleave") clearHoverPointer()
+})
+
+// opened directly: listen to the mouse ourselves
+if (window.parent === window) {
+    window.addEventListener("pointermove", (e) =>
+        setHoverPointer(
+            e.clientX / window.innerWidth,
+            e.clientY / window.innerHeight
+        )
+    )
+    window.addEventListener("pointerdown", (e) =>
+        setHoverPointer(
+            e.clientX / window.innerWidth,
+            e.clientY / window.innerHeight
+        )
+    )
+    document.addEventListener("pointerleave", clearHoverPointer)
+}
+
+const _hovEaseOut = (t) => 1 - Math.pow(1 - t, 3)
+const _hovEaseIn = (t) => t * t * t
+
+function addHoverStamp(point, now) {
+    const last = hover.stamps[hover.stamps.length - 1]
+    if (
+        last &&
+        last.p.distanceTo(point) < HOVER.spacing * hover.scale
+    ) {
+        last.touch = now
+        return
+    }
+    hover.stamps.push({ p: point.clone(), born: now, touch: now, r: 0 })
+    if (hover.stamps.length > HOVER_MAX) hover.stamps.shift()
+}
+
+// once per frame, after the camera is final
+function updateHover() {
+    if (!HOVER.enabled || !intro.done || hover.meshes.length === 0) {
+        hoverUniforms.uHovOn.value = 0
+        return
+    }
+
+    const now = performance.now() / 1000
+
+    // one raycast a frame while the pointer is over the embed,
+    // so the tear also follows when the camera glides on scroll;
+    // a still pointer keeps its spot open
+    if (hover.pointer) {
+        renderCamera.updateMatrixWorld()
+        hover.ndc.set(hover.pointer.x, hover.pointer.y)
+        hover.raycaster.setFromCamera(hover.ndc, renderCamera)
+        const hit = hover.raycaster.intersectObjects(
+            hover.meshes,
+            false
+        )[0]
+        if (hit) addHoverStamp(hit.point, now)
+    }
+
+    const R = HOVER.radius * hover.scale
+    for (let i = hover.stamps.length - 1; i >= 0; i--) {
+        const s = hover.stamps[i]
+        let r = R * _hovEaseOut(Math.min(1, (now - s.born) / HOVER.grow))
+        if (!HOVER.keep) {
+            const start =
+                Math.max(s.born + HOVER.grow, s.touch) + HOVER.hold
+            if (now > start) {
+                const k = (now - start) / HOVER.heal
+                if (k >= 1) {
+                    hover.stamps.splice(i, 1)
+                    continue
+                }
+                r *= 1 - _hovEaseIn(k)
+            }
+        }
+        s.r = r
+    }
+
+    for (let i = 0; i < HOVER_MAX; i++) {
+        const s = hover.stamps[i]
+        if (s) hoverPoints[i].set(s.p.x, s.p.y, s.p.z, s.r)
+        else hoverPoints[i].set(0, 0, 0, -1e6)
+    }
+
+    hoverUniforms.uHovOn.value = hover.stamps.length > 0 ? 1 : 0
+    hoverUniforms.uHovDpr.value = renderer.getPixelRatio()
+}
+
 function applyRevealShader(material) {
     material.onBeforeCompile = (shader) => {
         Object.assign(
             shader.uniforms,
-            revealUniforms
+            revealUniforms,
+            hoverUniforms
         )
 
         shader.vertexShader =
@@ -320,6 +600,7 @@ function applyRevealShader(material) {
                     f.z );
             }
             ` +
+            HOVER_FRAG_HEAD +
             shader.fragmentShader
                 .replace(
                     "void main() {",
@@ -374,10 +655,15 @@ function applyRevealShader(material) {
                     }
                     `
                 )
+                .replace(
+                    "#include <dithering_fragment>",
+                    HOVER_FRAG_BODY +
+                        "\n#include <dithering_fragment>"
+                )
     }
 
     material.customProgramCacheKey =
-        () => "daud-reveal"
+        () => "daud-reveal-hover"
 }
 
 /* ---------------------------------------------------------
@@ -1036,6 +1322,15 @@ loader.load(
         intro.minY = bounds.min.y
         intro.maxY = bounds.max.y
 
+        /* =================================================
+           HOVER: meshes to raycast + scale to the model
+        ================================================= */
+
+        gltf.scene.traverse((object) => {
+            if (object.isMesh) hover.meshes.push(object)
+        })
+        setHoverScale(bounds.max.y - bounds.min.y)
+
         markReady("gltf")
     },
 
@@ -1356,6 +1651,9 @@ function animate() {
     }
 
     centerOnPortrait()
+
+    /* ---------- hover tear ---------- */
+    updateHover()
 
     renderer.render(
         scene,
