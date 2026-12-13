@@ -155,13 +155,18 @@ scene.add(ambientLight)
 /* =========================================================
    INTRO REVEAL  (plays once, then hands off to scroll)
    ---------------------------------------------------------
+   Mixed-media burst, like layered torn paper:
    1. Camera starts wide + orbited, pushes into Camera_Hero
-   2. A glowing pink wire grid climbs the body bottom → top,
-      filled with a soft pink haze
-   3. A band of pink pixel blocks sweeps up over the
-      wireframe and reveals the real material behind it
+   2. From the chest, ragged rings grow out over the body:
+      a pink rim, a charcoal / white finish-line checker,
+      a charcoal band, and finally the real material.
+      Above the pink rim the model is still invisible.
 
-   Tuning: change values in INTRO below.
+   The hover effect (further down) is the same paper,
+   in small spots. Both share the look in PAPER below.
+
+   Tuning: change values in INTRO and PAPER below.
+   Sizes are a share of the model's height.
    Debug in the URL:
      ?intro=0.4   freeze the intro at 40% (0 → 1)
      ?intro=off   skip the intro
@@ -169,31 +174,22 @@ scene.add(ambientLight)
 
 const INTRO = {
     duration: 3.4, // seconds, whole intro
+    reveal: [0.08, 0.92], // when the paper burst runs (fractions of duration)
+    originHeight: 0.62, // where the burst starts: 0 = feet, 1 = top of head
 
-    // timing windows, as fractions of duration (0 → 1)
-    wireScan: [0.0, 0.62], // pink wire grid climbs up
-    solidScan: [0.24, 0.98], // pink pixel blocks + material follow
+    // paper rings
+    leadWidth: 0.05, // pink rim
+    checkerWidth: 0.08, // finish-line checker
+    trailWidth: 0.05, // charcoal band, then the material
+    edgeRoughness: 0.05, // how torn the edges are
+    tearFrequency: 6, // how many big tears around the body
+    shadowWidth: 0.015, // soft shadow under each paper edge
 
     // camera start pose, relative to Camera_Hero
     pullBack: 1.9, // distance multiplier
     orbitDeg: -38, // swing around the model (degrees)
     rise: 35, // extra height at start (scene units)
     fovBoost: 6, // extra FOV at start (degrees)
-
-    // look
-    wireColor: "#ff2e93", // grid lines
-    fillColor: "#ff9fd2", // haze inside the wireframe
-    fillOpacity: 0.28, // haze strength (0 = lines only)
-    rimGlow: 0.7, // extra glow on the silhouette edges
-    gridSize: 3.2, // wire grid cell size (scene units)
-    wireFade: 26, // how softly the wires fade in at the top
-    edgeNoise: 9, // how wavy the wire front is (0 = flat)
-
-    // pink pixel blocks that reveal the material
-    blockColor: "#ff2e93",
-    blockSize: 4.5, // size of each pixel block (scene units)
-    blockBand: 16, // height of the band of blocks
-    blockJitter: 18, // how ragged the block front is
 
     // false = once per page load
     // true  = once per browser tab session (skips on reload)
@@ -206,6 +202,17 @@ const INTRO = {
     // safety net: if no start signal arrives this many
     // seconds after the 3D is ready, play anyway
     startSignalTimeout: 20,
+}
+
+// the paper itself, shared by the intro and the hover
+const PAPER = {
+    pink: "#F3AFD0",
+    charcoal: "#303030",
+    white: "#FFFFFF",
+    checkerSize: 14, // CSS pixels, flat on screen like a collage
+    core: "halftone", // hover centre layer: halftone | lanes | pink | white
+    shading: 0.55, // how much light shows on the paper (0 = flat)
+    shadow: 0.35, // shadow each paper layer casts on the one below
 }
 
 const introParam =
@@ -235,7 +242,7 @@ if (INTRO.oncePerSession && !introSkip) {
 }
 
 /* ---------------------------------------------------------
-   Shared uniforms for the reveal shader
+   Shared uniforms for the paper shader
 --------------------------------------------------------- */
 
 function toOutputColor(hex) {
@@ -245,42 +252,13 @@ function toOutputColor(hex) {
         .convertLinearToSRGB()
 }
 
-const revealUniforms = {
-    uWireHeight: { value: -1e6 }, // world Y of the wire front
-    uSolidHeight: { value: -1e6 }, // world Y of the material front
-    uGrid: { value: INTRO.gridSize },
-    uWireFade: { value: INTRO.wireFade },
-    uBlock: { value: INTRO.blockSize },
-    uBand: { value: INTRO.blockBand },
-    uJitter: { value: INTRO.blockJitter },
-    uEdgeNoise: { value: INTRO.edgeNoise },
-    uFillOpacity: { value: INTRO.fillOpacity },
-    uRimGlow: { value: INTRO.rimGlow },
-    uWireColor: { value: toOutputColor(INTRO.wireColor) },
-    uFillColor: { value: toOutputColor(INTRO.fillColor) },
-    uBlockColor: { value: toOutputColor(INTRO.blockColor) },
-}
-
-function setRevealComplete() {
-    revealUniforms.uWireHeight.value = 1e6
-    revealUniforms.uSolidHeight.value = 1e6
-}
-
-if (introSkip) {
-    setRevealComplete()
-}
-
 /* =========================================================
-   HOVER: PIXEL UN-REVEAL  (after the intro)
+   HOVER: MIXED-MEDIA TEAR  (after the intro)
    ---------------------------------------------------------
-   Plays the intro reveal backwards, locally, wherever the
-   cursor touches the mannequin: the spot breaks into the
-   same pink pixel blocks and opens onto the pink wire grid
-   in the middle. When the cursor moves on, it holds for a
-   moment, then the blocks rebuild the material.
-
-   Same look as the intro: block size, band, jitter and
-   colours all come from INTRO above.
+   Wherever the cursor touches the mannequin, its surface
+   tears open into the same paper as the intro, with a pink
+   halftone in the middle. Each spot holds while the cursor
+   stays, then heals back to the real material.
 
    The canvas sits behind Framer and ignores the mouse, so
    Framer forwards the pointer:
@@ -289,6 +267,7 @@ if (introSkip) {
    Opened directly (not in an iframe) it listens to the mouse
    itself.
 
+   Sizes are a share of the model's height.
    Debug in the URL:  ?hover=off
 ========================================================= */
 
@@ -296,14 +275,19 @@ const HOVER = {
     enabled:
         new URLSearchParams(location.search).get("hover") !== "off",
 
-    // brush size as a share of the model's height. The outer
-    // INTRO.blockBand of it is pink blocks, the rest is wire grid.
-    radius: 0.2,
-    grow: 0.35, // seconds to break open
+    radius: 0.127, // brush size
+    grow: 0.35, // seconds to tear open
     hold: 0.6, // seconds it stays open after the cursor leaves the spot
-    heal: 0.9, // seconds to rebuild
-    spacing: 0.04, // distance between brush stamps, share of model height
+    heal: 0.9, // seconds to heal back
+    spacing: 0.03, // distance between brush stamps along a stroke
     keep: false, // true = never heals (paint mode)
+
+    leadWidth: 0.018, // pink rim
+    checkerWidth: 0.027, // finish-line checker
+    trailWidth: 0.015, // charcoal band, then the halftone
+    edgeRoughness: 0.027,
+    tearFrequency: 16.5,
+    shadowWidth: 0.0106,
 }
 
 const HOVER_MAX = 24 // stamps alive at once (shader array size)
@@ -313,35 +297,181 @@ for (let i = 0; i < HOVER_MAX; i++) {
     hoverPoints.push(new THREE.Vector4(0, 0, 0, -1e6))
 }
 
-const hoverUniforms = {
+const paperUniforms = {
+    // intro burst
+    uIntroOn: { value: 1 },
+    uIntroR: { value: -1e6 }, // radius of the burst (world units)
+    uIntroC: { value: new THREE.Vector3() }, // where it starts
+    uIntroW: { value: new THREE.Vector4() }, // widths: lead, checker, trail, shadow
+    uIntroE: { value: new THREE.Vector2(0, 1) }, // edge: roughness, frequency
+
+    // hover
     uHovPts: { value: hoverPoints },
     uHovOn: { value: 0 },
+    uHovW: { value: new THREE.Vector4() },
+    uHovE: { value: new THREE.Vector2(0, 1) },
+
+    // shared look
+    uPaperCheck: { value: PAPER.checkerSize },
+    uPaperCore: {
+        value: ["halftone", "lanes", "pink", "white"].indexOf(PAPER.core),
+    },
+    uPaperLit: { value: PAPER.shading },
+    uPaperShadow: { value: PAPER.shadow },
+    uPaperDpr: { value: 1 },
+    uPaperPink: { value: toOutputColor(PAPER.pink) },
+    uPaperChar: { value: toOutputColor(PAPER.charcoal) },
+    uPaperWhite: { value: toOutputColor(PAPER.white) },
+}
+
+function setRevealComplete() {
+    paperUniforms.uIntroOn.value = 0
+    paperUniforms.uIntroR.value = 1e6
+}
+
+if (introSkip) {
+    setRevealComplete()
 }
 
 // set once the model is loaded, from its real height
-function setHoverScale(modelHeight) {
-    hover.scale = modelHeight
+function setPaperScale(H) {
+    hover.scale = H
+    paperUniforms.uIntroW.value.set(
+        INTRO.leadWidth * H,
+        INTRO.checkerWidth * H,
+        INTRO.trailWidth * H,
+        INTRO.shadowWidth * H
+    )
+    paperUniforms.uIntroE.value.set(
+        INTRO.edgeRoughness * H,
+        INTRO.tearFrequency / H
+    )
+    paperUniforms.uHovW.value.set(
+        HOVER.leadWidth * H,
+        HOVER.checkerWidth * H,
+        HOVER.trailWidth * H,
+        HOVER.shadowWidth * H
+    )
+    paperUniforms.uHovE.value.set(
+        HOVER.edgeRoughness * H,
+        HOVER.tearFrequency / H
+    )
 }
 
-const HOVER_FRAG_HEAD = `
+const PAPER_FRAG_HEAD = `
+    varying vec3 vRevealWorld;
+    uniform float uIntroOn, uIntroR;
+    uniform vec3 uIntroC;
+    uniform vec4 uIntroW;
+    uniform vec2 uIntroE;
     uniform vec4 uHovPts[ ${HOVER_MAX} ];
     uniform float uHovOn;
+    uniform vec4 uHovW;
+    uniform vec2 uHovE;
+    uniform float uPaperCheck, uPaperCore, uPaperLit, uPaperShadow, uPaperDpr;
+    uniform vec3 uPaperPink, uPaperChar, uPaperWhite;
+
+    float paperHash( vec3 p ) {
+        p = fract( p * 0.3183099 + 0.1 );
+        p *= 17.0;
+        return fract( p.x * p.y * p.z * ( p.x + p.y + p.z ) );
+    }
+    float paperNoise( vec3 p ) {
+        vec3 i = floor( p );
+        vec3 f = fract( p );
+        f = f * f * ( 3.0 - 2.0 * f );
+        return mix(
+            mix( mix( paperHash( i ), paperHash( i + vec3( 1, 0, 0 ) ), f.x ),
+                 mix( paperHash( i + vec3( 0, 1, 0 ) ), paperHash( i + vec3( 1, 1, 0 ) ), f.x ), f.y ),
+            mix( mix( paperHash( i + vec3( 0, 0, 1 ) ), paperHash( i + vec3( 1, 0, 1 ) ), f.x ),
+                 mix( paperHash( i + vec3( 0, 1, 1 ) ), paperHash( i + vec3( 1, 1, 1 ) ), f.x ), f.y ),
+            f.z );
+    }
+    float paperFbm( vec3 p ) {
+        float v = 0.0, a = 0.5;
+        for ( int i = 0; i < 4; i++ ) { v += a * paperNoise( p ); p = p * 2.07 + 11.3; a *= 0.5; }
+        return v;
+    }
+    // ragged paper edge, different for each layer (k).
+    // e = ( roughness, frequency )
+    float paperEdge( float k, vec2 e ) {
+        vec3 p = vRevealWorld * e.y;
+        return ( paperFbm( p + k * 5.37 ) - 0.5 ) * 2.0 * e.x
+             + ( paperNoise( p * 7.0 + k * 2.1 ) - 0.5 ) * 0.35 * e.x;
+    }
+    // f > 0 inside the burst / brush. w = ( lead, checker, trail, shadow width )
+    // returns the paper colour in rgb and the top layer in a:
+    // -1 outside, 0 pink, 1 checker, 2 charcoal, 3 centre
+    vec4 paperLayers( float f, vec4 w, vec2 e, out float shade ) {
+        float e0 = f + paperEdge( 1.0, e );
+        float e1 = f + paperEdge( 2.0, e ) - w.x;
+        float e2 = f + paperEdge( 3.0, e ) - w.x - w.y;
+        float e3 = f + paperEdge( 4.0, e ) - w.x - w.y - w.z;
+
+        vec2 cc = floor( gl_FragCoord.xy / uPaperDpr / uPaperCheck );
+        vec3 chk = mod( cc.x + cc.y, 2.0 ) < 1.0 ? uPaperChar : uPaperWhite;
+
+        vec3 c = vec3( 0.0 );
+        float top = -1.0;
+        if ( e0 > 0.0 ) { c = uPaperPink; top = 0.0; }
+        if ( e1 > 0.0 ) { c = chk; top = 1.0; }
+        if ( e2 > 0.0 ) { c = uPaperChar; top = 2.0; }
+        if ( e3 > 0.0 ) { top = 3.0; }
+
+        // each inner layer sits on top and casts a soft shadow
+        float s = 0.0;
+        if ( top < 0.0 ) s = max( s, 1.0 - smoothstep( 0.0, w.w, -e0 ) );
+        if ( top < 1.0 ) s = max( s, 1.0 - smoothstep( 0.0, w.w, -e1 ) );
+        if ( top < 2.0 ) s = max( s, 1.0 - smoothstep( 0.0, w.w, -e2 ) );
+        if ( top < 3.0 ) s = max( s, 1.0 - smoothstep( 0.0, w.w, -e3 ) );
+        shade = s;
+        return vec4( c, top );
+    }
+    vec3 paperCore() {
+        vec2 sp = gl_FragCoord.xy / uPaperDpr;
+        if ( uPaperCore < 0.5 ) {
+            vec2 g = mod( sp, 9.0 ) - 4.5;
+            return length( g ) < 3.0 ? uPaperPink : uPaperChar;
+        }
+        if ( uPaperCore < 1.5 ) return mod( ( sp.x + sp.y ) / 6.0, 2.0 ) < 0.5 ? uPaperWhite : uPaperPink;
+        if ( uPaperCore < 2.5 ) return uPaperPink;
+        return uPaperWhite;
+    }
+    vec3 paperLit( vec3 c, vec3 n ) {
+        float l = 0.55 + 0.6 * max( dot( n, normalize( vec3( 0.4, 0.6, 0.8 ) ) ), 0.0 );
+        return c * mix( 1.0, l, uPaperLit );
+    }
 `
 
-// runs right after the intro works out rSolid: pulls rSolid
-// down inside the brush, so the intro's own wire + block
-// code draws the hole. Measured per pixel block, so the
-// edge steps in whole blocks like the intro.
-const HOVER_FRAG_BODY = `
+// first thing in main(): skip what the burst hasn't reached
+const PAPER_FRAG_START = `
+    if ( uIntroOn > 0.5 &&
+         uIntroR - distance( vRevealWorld, uIntroC ) + paperEdge( 1.0, uIntroE ) <= 0.0 ) discard;
+`
+
+// last thing in main(), after tone mapping + sRGB, so the
+// colours land exactly on the brand hex values
+const PAPER_FRAG_END = `
+    if ( uIntroOn > 0.5 ) {
+        float pShade;
+        vec4 pl = paperLayers( uIntroR - distance( vRevealWorld, uIntroC ), uIntroW, uIntroE, pShade );
+        // layer 3 is the real material
+        if ( pl.a >= 0.0 && pl.a < 2.5 ) gl_FragColor = vec4( paperLit( pl.rgb, normal ), 1.0 );
+        gl_FragColor.rgb *= 1.0 - uPaperShadow * pShade;
+    }
     if ( uHovOn > 0.5 ) {
-        vec3 hCell = ( rCell + 0.5 ) * uBlock;
-        float hIn = -1e6;
+        float hf = -1e6;
         for ( int i = 0; i < ${HOVER_MAX}; i++ ) {
             vec4 q = uHovPts[ i ];
-            hIn = max( hIn, q.w - distance( hCell, q.xyz ) );
+            hf = max( hf, q.w - distance( vRevealWorld, q.xyz ) );
         }
-        hIn += ( rRand - 0.5 ) * uJitter;
-        rSolid = min( rSolid, uBand - hIn );
+        if ( hf > -( uHovW.x + uHovW.y + uHovW.z + uHovW.w + uHovE.x * 2.0 ) ) {
+            float hShade;
+            vec4 hl = paperLayers( hf, uHovW, uHovE, hShade );
+            if ( hl.a > 2.5 ) hl.rgb = paperCore();
+            if ( hl.a >= 0.0 ) gl_FragColor = vec4( paperLit( hl.rgb, normal ), 1.0 );
+            gl_FragColor.rgb *= 1.0 - uPaperShadow * hShade;
+        }
     }
 `
 
@@ -350,7 +480,6 @@ const hover = {
     meshes: [],
     stamps: [],
     pointer: null, // latest pointer in NDC, or null when away
-    pointerDirty: false,
     raycaster: new THREE.Raycaster(),
     ndc: new THREE.Vector2(),
 }
@@ -358,7 +487,6 @@ const hover = {
 function setHoverPointer(x01, y01) {
     if (!HOVER.enabled) return
     hover.pointer = { x: x01 * 2 - 1, y: -(y01 * 2 - 1) }
-    hover.pointerDirty = true
 }
 
 function clearHoverPointer() {
@@ -380,18 +508,13 @@ window.addEventListener("message", (event) => {
 
 // opened directly: listen to the mouse ourselves
 if (window.parent === window) {
-    window.addEventListener("pointermove", (e) =>
+    const onPointer = (e) =>
         setHoverPointer(
             e.clientX / window.innerWidth,
             e.clientY / window.innerHeight
         )
-    )
-    window.addEventListener("pointerdown", (e) =>
-        setHoverPointer(
-            e.clientX / window.innerWidth,
-            e.clientY / window.innerHeight
-        )
-    )
+    window.addEventListener("pointermove", onPointer)
+    window.addEventListener("pointerdown", onPointer)
     document.addEventListener("pointerleave", clearHoverPointer)
 }
 
@@ -413,8 +536,10 @@ function addHoverStamp(point, now) {
 
 // once per frame, after the camera is final
 function updateHover() {
+    paperUniforms.uPaperDpr.value = renderer.getPixelRatio()
+
     if (!HOVER.enabled || !intro.done || hover.meshes.length === 0) {
-        hoverUniforms.uHovOn.value = 0
+        paperUniforms.uHovOn.value = 0
         return
     }
 
@@ -459,16 +584,12 @@ function updateHover() {
         else hoverPoints[i].set(0, 0, 0, -1e6)
     }
 
-    hoverUniforms.uHovOn.value = hover.stamps.length > 0 ? 1 : 0
+    paperUniforms.uHovOn.value = hover.stamps.length > 0 ? 1 : 0
 }
 
 function applyRevealShader(material) {
     material.onBeforeCompile = (shader) => {
-        Object.assign(
-            shader.uniforms,
-            revealUniforms,
-            hoverUniforms
-        )
+        Object.assign(shader.uniforms, paperUniforms)
 
         shader.vertexShader =
             "varying vec3 vRevealWorld;\n" +
@@ -479,100 +600,20 @@ function applyRevealShader(material) {
             )
 
         shader.fragmentShader =
-            `varying vec3 vRevealWorld;
-            uniform float uWireHeight;
-            uniform float uSolidHeight;
-            uniform float uGrid;
-            uniform float uWireFade;
-            uniform float uBlock;
-            uniform float uBand;
-            uniform float uJitter;
-            uniform float uEdgeNoise;
-            uniform float uFillOpacity;
-            uniform float uRimGlow;
-            uniform vec3 uWireColor;
-            uniform vec3 uFillColor;
-            uniform vec3 uBlockColor;
-
-            float revealHash( vec3 p ) {
-                p = fract( p * 0.3183099 + 0.1 );
-                p *= 17.0;
-                return fract( p.x * p.y * p.z * ( p.x + p.y + p.z ) );
-            }
-
-            // smooth value noise, keeps the fronts wavy, not blocky
-            float revealNoise( vec3 p ) {
-                vec3 i = floor( p );
-                vec3 f = fract( p );
-                f = f * f * ( 3.0 - 2.0 * f );
-                return mix(
-                    mix( mix( revealHash( i ), revealHash( i + vec3( 1, 0, 0 ) ), f.x ),
-                         mix( revealHash( i + vec3( 0, 1, 0 ) ), revealHash( i + vec3( 1, 1, 0 ) ), f.x ), f.y ),
-                    mix( mix( revealHash( i + vec3( 0, 0, 1 ) ), revealHash( i + vec3( 1, 0, 1 ) ), f.x ),
-                         mix( revealHash( i + vec3( 0, 1, 1 ) ), revealHash( i + vec3( 1, 1, 1 ) ), f.x ), f.y ),
-                    f.z );
-            }
-            ` +
-            HOVER_FRAG_HEAD +
+            PAPER_FRAG_HEAD +
             shader.fragmentShader
                 .replace(
                     "void main() {",
-                    `void main() {
-                    float rWave = ( revealNoise( vRevealWorld * 0.06 ) - 0.5 ) * uEdgeNoise;
-                    // > 0 means this point is below the front
-                    float rWire = uWireHeight - vRevealWorld.y + rWave;
-
-                    // material front moves in pixel blocks, each block
-                    // with its own random offset for a ragged edge
-                    vec3 rCell = floor( vRevealWorld / uBlock );
-                    float rRand = revealHash( rCell );
-                    float rSolid = uSolidHeight
-                        - ( rCell.y + 0.5 ) * uBlock
-                        + ( rRand - 0.5 ) * uJitter;
-                    ` + HOVER_FRAG_BODY + `
-
-                    if ( rSolid < 0.0 ) {
-                        // ---- not solid yet: pink wireframe + haze ----
-                        float rWireVis = smoothstep( 0.0, uWireFade, rWire );
-                        if ( rWireVis < 0.003 ) discard;
-
-                        // grid that wraps the surface (triplanar, world space)
-                        vec3 rG = vRevealWorld / uGrid;
-                        vec3 rD = abs( fract( rG - 0.5 ) - 0.5 ) / max( fwidth( rG ), vec3( 1e-4 ) );
-                        vec3 rN = abs( inverseTransformDirection( normalize( vNormal ), viewMatrix ) );
-                        rN = pow( rN, vec3( 4.0 ) );
-                        rN /= ( rN.x + rN.y + rN.z );
-                        float rLine =
-                            ( 1.0 - clamp( min( rD.y, rD.z ) - 0.2, 0.0, 1.0 ) ) * rN.x +
-                            ( 1.0 - clamp( min( rD.x, rD.z ) - 0.2, 0.0, 1.0 ) ) * rN.y +
-                            ( 1.0 - clamp( min( rD.x, rD.y ) - 0.2, 0.0, 1.0 ) ) * rN.z;
-
-                        // glow on the silhouette edges, like a hologram
-                        float rFacing = abs( dot( normalize( vNormal ), normalize( vViewPosition ) ) );
-                        float rRim = pow( 1.0 - rFacing, 2.0 ) * uRimGlow;
-
-                        float rFillA = uFillOpacity + rRim;
-                        vec3 rCol = mix( uFillColor, uWireColor, rLine );
-                        float rA = max( rLine, rFillA );
-
-                        rA = clamp( rA * rWireVis, 0.0, 1.0 );
-                        // premultiplied, canvas is transparent
-                        gl_FragColor = vec4( rCol * rA, rA );
-                        return;
-                    }
-
-                    if ( rSolid < uBand ) {
-                        // ---- the pink pixel blocks ----
-                        float rFlick = 0.82 + 0.36 * rRand;
-                        gl_FragColor = vec4( min( uBlockColor * rFlick, vec3( 1.0 ) ), 1.0 );
-                        return;
-                    }
-                    `
+                    "void main() {\n" + PAPER_FRAG_START
+                )
+                .replace(
+                    "#include <dithering_fragment>",
+                    PAPER_FRAG_END + "\n#include <dithering_fragment>"
                 )
     }
 
     material.customProgramCacheKey =
-        () => "daud-reveal-hover"
+        () => "daud-paper"
 }
 
 /* ---------------------------------------------------------
@@ -588,6 +629,8 @@ const intro = {
     done: introSkip,
     startTime: 0,
     focus: new THREE.Vector3(),
+    origin: new THREE.Vector3(), // where the paper burst starts
+    reach: 1, // how far the burst must grow
     minY: 0,
     maxY: 1,
     progress: 0,
@@ -802,37 +845,28 @@ const _lookQ = new THREE.Quaternion()
 const _localQ = new THREE.Quaternion()
 
 function applyIntro(t) {
-    /* ------------- reveal shader ------------- */
+    /* ------------- paper burst ------------- */
 
-    const wireT = easeInOutSine(
-        windowT(t, INTRO.wireScan)
+    const H = intro.maxY - intro.minY
+    const revealT = easeInOutCubic(windowT(t, INTRO.reveal))
+
+    paperUniforms.uIntroC.value.copy(intro.origin)
+
+    // start just short of the origin (nothing shows), end past
+    // the farthest point of the model plus every paper ring
+    const rings =
+        (INTRO.leadWidth +
+            INTRO.checkerWidth +
+            INTRO.trailWidth +
+            INTRO.edgeRoughness * 1.5 +
+            INTRO.shadowWidth) *
+        H
+
+    paperUniforms.uIntroR.value = THREE.MathUtils.lerp(
+        -INTRO.edgeRoughness * 1.5 * H,
+        intro.reach + rings,
+        revealT
     )
-
-    const solidT = easeInOutSine(
-        windowT(t, INTRO.solidScan)
-    )
-
-    const pad =
-        INTRO.edgeNoise +
-        INTRO.blockJitter * 0.5 +
-        INTRO.blockBand +
-        INTRO.blockSize
-
-    // wire front travels further so the grid is fully
-    // faded in at the top before the material catches up
-    revealUniforms.uWireHeight.value =
-        THREE.MathUtils.lerp(
-            intro.minY - pad,
-            intro.maxY + pad + INTRO.wireFade,
-            wireT
-        )
-
-    revealUniforms.uSolidHeight.value =
-        THREE.MathUtils.lerp(
-            intro.minY - pad,
-            intro.maxY + pad,
-            solidT
-        )
 
     /* ------------- camera push ------------- */
 
@@ -1238,7 +1272,24 @@ loader.load(
         gltf.scene.traverse((object) => {
             if (object.isMesh) hover.meshes.push(object)
         })
-        setHoverScale(bounds.max.y - bounds.min.y)
+        setPaperScale(bounds.max.y - bounds.min.y)
+
+        // where the intro burst starts, and how far it must
+        // grow to cover the whole model
+        intro.origin.set(
+            intro.focus.x,
+            THREE.MathUtils.lerp(bounds.min.y, bounds.max.y, INTRO.originHeight),
+            intro.focus.z
+        )
+        intro.reach = 0
+        for (let i = 0; i < 8; i++) {
+            const corner = new THREE.Vector3(
+                i & 1 ? bounds.max.x : bounds.min.x,
+                i & 2 ? bounds.max.y : bounds.min.y,
+                i & 4 ? bounds.max.z : bounds.min.z
+            )
+            intro.reach = Math.max(intro.reach, corner.distanceTo(intro.origin))
+        }
 
         markReady("gltf")
     },
