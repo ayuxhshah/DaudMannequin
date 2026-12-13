@@ -625,6 +625,10 @@ const LIQUID = {
     swirl: 1.6, // how much the flow curls into eddies (0 = straight smears)
     persistence: 0.94, // how long the trail lasts (per frame at 60fps, 0–1)
     resolution: 160, // fluid grid height in cells (higher = finer, slower)
+
+    // film grain on the mannequin (the background stays clean)
+    grain: 0.045, // strength (0 = off)
+    grainFps: 24, // how often the grain pattern changes (0 = still)
 }
 
 // every material draws into this, then the liquid pass puts
@@ -719,12 +723,19 @@ const compositeMaterial = new THREE.ShaderMaterial({
         uStrength: { value: LIQUID.strength },
         uMax: { value: LIQUID.maxShift },
         uOn: { value: 0 },
+        uGrain: { value: LIQUID.grain },
+        uGrainSeed: { value: 0 },
     },
     vertexShader: _fsVert,
     fragmentShader: `
         varying vec2 vUv;
         uniform sampler2D uScene, uVel;
-        uniform float uStrength, uMax, uOn;
+        uniform float uStrength, uMax, uOn, uGrain, uGrainSeed;
+        float gh( vec2 p ) {
+            vec3 q = fract( vec3( p.xyx ) * 0.1031 );
+            q += dot( q, q.yzx + 33.33 );
+            return fract( ( q.x + q.y ) * q.z );
+        }
         void main() {
             vec2 shift = vec2( 0.0 );
             if ( uOn > 0.5 ) {
@@ -733,7 +744,13 @@ const compositeMaterial = new THREE.ShaderMaterial({
                 if ( l > uMax ) shift *= uMax / l;
             }
             // already tone mapped + sRGB, premultiplied: pass straight through
-            gl_FragColor = texture2D( uScene, vUv - shift );
+            vec4 c = texture2D( uScene, vUv - shift );
+
+            // grain, scaled by alpha so it only sits on the mannequin
+            float n = gh( gl_FragCoord.xy + uGrainSeed * 97.0 ) - 0.5;
+            c.rgb = clamp( c.rgb + n * uGrain * c.a, 0.0, c.a );
+
+            gl_FragColor = c;
         }
     `,
     blending: THREE.NoBlending,
@@ -810,6 +827,11 @@ function renderFrame(dt) {
     compositeMaterial.uniforms.uOn.value = active ? 1 : 0
     compositeMaterial.uniforms.uStrength.value = LIQUID.strength
     compositeMaterial.uniforms.uMax.value = LIQUID.maxShift
+    compositeMaterial.uniforms.uGrain.value = LIQUID.grain
+    compositeMaterial.uniforms.uGrainSeed.value =
+        LIQUID.grainFps > 0
+            ? Math.floor((performance.now() / 1000) * LIQUID.grainFps) % 1000
+            : 0
     renderer.setRenderTarget(null)
     renderer.render(compositeScene, _fsCam)
 
