@@ -1108,66 +1108,94 @@ function centerOnPortrait() {
 }
 
 /* =========================================================
-   CAMERA INTERPOLATION
-   DO NOT CHANGE
+   CAMERA FLOW  (scroll → camera, smooth + magnetic)
+   ---------------------------------------------------------
+   Framer sends progress: 0 = top of Hero, 1 = top of Tagline …
+   (one whole number per section, see SendScrollProgress).
+
+   1. MAGNET   near each whole number the camera stays parked
+               on that section's Blender camera, and only
+               travels in the middle of the scroll between two
+               sections. Eased in and out, so it settles.
+   2. GLIDE    the camera chases the scroll with a little lag,
+               so it keeps gliding after you stop scrolling.
+   3. ORBIT    between two cameras it swings around the model
+               (keeping its distance) instead of cutting
+               straight through it.
+
+   Tuning: CAMERA_FLOW below.
 ========================================================= */
 
-function updateCamera(
-    progress
-) {
-    if (
-        cameraStates.length ===
-        0
-    ) {
+const CAMERA_FLOW = {
+    hold: 0.2, // 0 → 0.45: share of each section's scroll where the camera stays parked (each end)
+    follow: 4.5, // how fast the camera catches up with the scroll (lower = floatier)
+    orbit: true, // swing around the model between cameras
+}
+
+let smoothProgress = 0
+
+function smootherstep(x) {
+    x = Math.max(0, Math.min(1, x))
+    return x * x * x * (x * (x * 6 - 15) + 10)
+}
+
+// scroll progress → camera progress with a parked zone at each section
+function magnet(progress) {
+    const i = Math.floor(progress)
+    const f = progress - i
+    const h = CAMERA_FLOW.hold
+    return i + smootherstep((f - h) / (1 - 2 * h))
+}
+
+const _offA = new THREE.Vector3()
+const _offB = new THREE.Vector3()
+const _sphA = new THREE.Spherical()
+const _sphB = new THREE.Spherical()
+
+function orbitLerp(a, b, t, out) {
+    _offA.copy(a).sub(intro.focus)
+    _offB.copy(b).sub(intro.focus)
+    _sphA.setFromVector3(_offA)
+    _sphB.setFromVector3(_offB)
+
+    let dTheta = _sphB.theta - _sphA.theta
+    if (dTheta > Math.PI) dTheta -= Math.PI * 2
+    if (dTheta < -Math.PI) dTheta += Math.PI * 2
+
+    _sphA.radius = THREE.MathUtils.lerp(_sphA.radius, _sphB.radius, t)
+    _sphA.phi = THREE.MathUtils.lerp(_sphA.phi, _sphB.phi, t)
+    _sphA.theta = _sphA.theta + dTheta * t
+
+    return out.setFromSpherical(_sphA).add(intro.focus)
+}
+
+function updateCamera(progress) {
+    if (cameraStates.length === 0) {
         return
     }
 
-    const maxProgress =
-        cameraStates.length - 1
+    const maxProgress = cameraStates.length - 1
 
-    const clampedProgress =
-        Math.max(
-            0,
-            Math.min(
-                progress,
-                maxProgress
-            )
-        )
-
-    const index =
-        Math.floor(
-            clampedProgress
-        )
-
-    const nextIndex =
-        Math.min(
-            index + 1,
-            cameraStates.length - 1
-        )
-
-    const t =
-        clampedProgress -
-        index
-
-    const current =
-        cameraStates[index]
-
-    const next =
-        cameraStates[nextIndex]
-
-    /* -------------------------------------------------
-       POSITION
-    ------------------------------------------------- */
-
-    renderCamera.position.lerpVectors(
-        current.position,
-        next.position,
-        t
+    const shaped = magnet(
+        Math.max(0, Math.min(progress, maxProgress))
     )
 
-    /* -------------------------------------------------
-       ROTATION
-    ------------------------------------------------- */
+    const index = Math.min(Math.floor(shaped), maxProgress)
+    const nextIndex = Math.min(index + 1, maxProgress)
+    const t = shaped - index
+
+    const current = cameraStates[index]
+    const next = cameraStates[nextIndex]
+
+    /* ---------- position ---------- */
+
+    if (CAMERA_FLOW.orbit && intro.ready.gltf) {
+        orbitLerp(current.position, next.position, t, renderCamera.position)
+    } else {
+        renderCamera.position.lerpVectors(current.position, next.position, t)
+    }
+
+    /* ---------- rotation ---------- */
 
     renderCamera.quaternion.slerpQuaternions(
         current.quaternion,
@@ -1175,30 +1203,11 @@ function updateCamera(
         t
     )
 
-    /* -------------------------------------------------
-       CAMERA PROPERTIES
-    ------------------------------------------------- */
+    /* ---------- lens ---------- */
 
-    renderCamera.fov =
-        THREE.MathUtils.lerp(
-            current.fov,
-            next.fov,
-            t
-        )
-
-    renderCamera.near =
-        THREE.MathUtils.lerp(
-            current.near,
-            next.near,
-            t
-        )
-
-    renderCamera.far =
-        THREE.MathUtils.lerp(
-            current.far,
-            next.far,
-            t
-        )
+    renderCamera.fov = THREE.MathUtils.lerp(current.fov, next.fov, t)
+    renderCamera.near = THREE.MathUtils.lerp(current.near, next.near, t)
+    renderCamera.far = THREE.MathUtils.lerp(current.far, next.far, t)
 
     // phones: step back instead of cropping
     portraitDolly()
@@ -1244,9 +1253,10 @@ window.addEventListener(
                 )
             )
 
-        updateCamera(
-            scrollProgress
-        )
+        // before the intro is done, jump straight there
+        if (!intro.done) {
+            smoothProgress = scrollProgress
+        }
     }
 )
 
@@ -1278,8 +1288,8 @@ function handleResize() {
 
     renderCamera.updateProjectionMatrix()
 
-    // re-fit the FOV for the new screen shape
-    updateCamera(scrollProgress)
+    // re-fit for the new screen shape
+    updateCamera(smoothProgress)
 }
 
 window.addEventListener(
@@ -1291,15 +1301,34 @@ window.addEventListener(
    RENDER LOOP
 ========================================================= */
 
+let lastFrameTime = performance.now()
+
 function animate() {
     requestAnimationFrame(
         animate
     )
 
+    const now = performance.now()
+    const dt = Math.min(0.1, (now - lastFrameTime) / 1000)
+    lastFrameTime = now
+
+    /* ---------- camera glide ---------- */
+
+    if (intro.done && cameraStates.length > 0) {
+        const gap = scrollProgress - smoothProgress
+
+        if (Math.abs(gap) > 0.00005) {
+            smoothProgress +=
+                gap * (1 - Math.exp(-CAMERA_FLOW.follow * dt))
+            updateCamera(smoothProgress)
+        }
+    }
+
     /* ---------- intro reveal ---------- */
 
     if (!intro.done && cameraStates.length > 0) {
         // start from wherever scroll wants the camera
+        smoothProgress = scrollProgress
         updateCamera(scrollProgress)
 
         if (introDebugT !== null) {
