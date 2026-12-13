@@ -869,6 +869,11 @@ loader.load(
                             baked lightmap usage.
                         */
 
+                        // socks: black, to match the tee and shorts
+                        if (material.name === "Sports Socks") {
+                            material.color.setRGB(0.012, 0.012, 0.012)
+                        }
+
                         material.lightMap =
                             null
 
