@@ -1047,17 +1047,19 @@ loader.load(
 /* =========================================================
    PORTRAIT FIT  (phones)
    ---------------------------------------------------------
-   The Blender cameras are framed for a wide screen. Three.js
-   keeps the vertical FOV, so on a tall phone screen the sides
-   get cut and the model looks huge and cropped. When the
-   screen is narrower than PORTRAIT_FIT.aspect, widen the FOV
-   so the shot keeps the width it would have at that aspect.
-   Tune: PORTRAIT_FIT.aspect (higher = more zoomed out)
-   Debug in the URL: ?fit=1.2
+   The Blender cameras are framed for a wide screen, so on a
+   tall phone screen only the middle of the shot shows. When
+   the screen is narrower than PORTRAIT_FIT.aspect, the camera
+   is pulled straight back (same lens, so no fish-eye) to show
+   more of the model, and the model is centred left/right.
+   Tune: PORTRAIT_FIT.aspect
+     higher = smaller model, more room around it
+     lower  = bigger model, more gets cut off
+   Debug in the URL: ?fit=0.8
 ========================================================= */
 
 const PORTRAIT_FIT = {
-    aspect: 1.2,
+    aspect: 0.62,
     center: 1.0, // 1 = model centred left/right on phones, 0 = as framed in Blender
 }
 
@@ -1068,14 +1070,23 @@ const PORTRAIT_FIT = {
     if (!isNaN(f)) PORTRAIT_FIT.aspect = f
 }
 
-function fitFov(fov) {
+const _fwd = new THREE.Vector3()
+const _toFocus = new THREE.Vector3()
+
+// pull the camera back along its own view direction
+function portraitDolly() {
     const aspect = renderCamera.aspect
-    if (aspect >= PORTRAIT_FIT.aspect) return fov
-    const half = THREE.MathUtils.degToRad(fov) / 2
-    const wider = Math.atan(
-        Math.tan(half) * (PORTRAIT_FIT.aspect / aspect)
-    )
-    return THREE.MathUtils.radToDeg(wider * 2)
+    if (aspect >= PORTRAIT_FIT.aspect) return
+    if (!intro.focus) return
+    const k = PORTRAIT_FIT.aspect / aspect
+    _fwd.set(0, 0, -1).applyQuaternion(renderCamera.quaternion)
+    _toFocus.copy(intro.focus).sub(renderCamera.position)
+    const dist = _toFocus.dot(_fwd)
+    if (dist <= 0) return
+    renderCamera.position.addScaledVector(_fwd, -dist * (k - 1))
+    if (renderCamera.far < dist * k * 2) {
+        renderCamera.far = dist * k * 2
+    }
 }
 
 const _centerV = new THREE.Vector3()
@@ -1168,13 +1179,12 @@ function updateCamera(
        CAMERA PROPERTIES
     ------------------------------------------------- */
 
-    renderCamera.fov = fitFov(
+    renderCamera.fov =
         THREE.MathUtils.lerp(
             current.fov,
             next.fov,
             t
         )
-    )
 
     renderCamera.near =
         THREE.MathUtils.lerp(
@@ -1189,6 +1199,9 @@ function updateCamera(
             next.far,
             t
         )
+
+    // phones: step back instead of cropping
+    portraitDolly()
 
     renderCamera.updateProjectionMatrix()
 }
