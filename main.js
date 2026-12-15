@@ -1681,6 +1681,9 @@ function centerOnPortrait() {
    The shot slides down (a lens shift, so the perspective
    doesn't change) and pulls back a touch, leaving white
    space at the top for the text, like the How to join view.
+   Some cameras also slide sideways (TEXT_CLEAR.pan): the
+   How to join camera is framed on the shoulder, so it moves
+   left to bring the head into the shot.
    Tune: TEXT_CLEAR below.  Debug in the URL: ?clear=1
 ========================================================= */
 
@@ -1688,6 +1691,23 @@ const TEXT_CLEAR = {
     shift: 0.55, // how far the model slides down (0.5 = a quarter of the screen)
     shrink: 0.12, // how much smaller it gets (0.12 = 12%)
     speed: 5, // how fast it eases in and out
+    // per camera, how far the picture slides left (+) or right (-),
+    // in screen widths × 2 (1 = half the screen)
+    pan: {
+        Camera_Project: 1.1,
+    },
+}
+
+// which cameras the shot is between right now (set by updateCamera)
+const camBlend = { index: 0, nextIndex: 0, t: 0 }
+
+function cameraWeight(name) {
+    const i = cameraOrder.indexOf(name)
+    if (i < 0) return 0
+    let w = 0
+    if (camBlend.index === i) w += 1 - camBlend.t
+    if (camBlend.nextIndex === i) w += camBlend.t
+    return Math.min(1, w)
 }
 
 const textClear = { target: 0, value: 0 }
@@ -1720,6 +1740,11 @@ function applyTextClear(dt) {
     m[0] *= s
     m[5] *= s
     m[9] += TEXT_CLEAR.shift * a // + moves the picture down
+    let pan = 0
+    for (const name in TEXT_CLEAR.pan) {
+        pan += TEXT_CLEAR.pan[name] * cameraWeight(name)
+    }
+    m[8] += pan * a // + moves the picture left
     renderCamera.projectionMatrixInverse.copy(renderCamera.projectionMatrix).invert()
 }
 
@@ -1802,6 +1827,9 @@ function updateCamera(progress) {
 
     const current = cameraStates[index]
     const next = cameraStates[nextIndex]
+    camBlend.index = index
+    camBlend.nextIndex = nextIndex
+    camBlend.t = t
 
     /* ---------- position ---------- */
 
