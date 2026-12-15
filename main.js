@@ -479,11 +479,19 @@ const PAPER_FRAG_END = `
     }
 `
 
+// touch screens have no hover: a finger's position only counts for a
+// moment after it moves, or the last spot it touched would keep tearing
+// the paper while the camera glides on scroll
+const TOUCH_SCREEN =
+    typeof matchMedia === "function" && matchMedia("(hover: none)").matches
+const TOUCH_POINTER_LIFE = 0.3 // seconds
+
 const hover = {
     scale: 1,
     meshes: [],
     stamps: [],
     pointer: null, // latest pointer in NDC, or null when away
+    pointerTime: 0, // when it last moved (s)
     raycaster: new THREE.Raycaster(),
     ndc: new THREE.Vector2(),
 }
@@ -491,6 +499,7 @@ const hover = {
 function setHoverPointer(x01, y01) {
     if (!HOVER.enabled) return
     hover.pointer = { x: x01 * 2 - 1, y: -(y01 * 2 - 1) }
+    hover.pointerTime = performance.now() / 1000
 }
 
 function clearHoverPointer() {
@@ -548,6 +557,15 @@ function updateHover() {
     }
 
     const now = performance.now() / 1000
+
+    // phones: forget the finger once it stops moving
+    if (
+        TOUCH_SCREEN &&
+        hover.pointer &&
+        now - hover.pointerTime > TOUCH_POINTER_LIFE
+    ) {
+        hover.pointer = null
+    }
 
     // one raycast a frame while the pointer is over the embed,
     // so the tear also follows when the camera glides on scroll;
@@ -1613,6 +1631,14 @@ loader.load(
    Debug in the URL: ?fit=0.8  ?herofit=0.8
 ========================================================= */
 
+// phones: nudge particular shots after the fit
+//   down: how far the model slides down (0.5 = a quarter of the screen)
+//   zoom: how much bigger it gets (1.12 = 12%)
+const PHONE_SHOT = {
+    // FAQ: lower and a bit bigger, closer to the accordion
+    Camera_Contact: { down: 0.26, zoom: 1.12 },
+}
+
 const PORTRAIT_FIT = {
     aspect: 0.62,
     heroAspect: 0.74, // hero on phones: further out than the rest
@@ -1664,8 +1690,17 @@ function centerOnPortrait() {
     renderCamera.updateMatrixWorld()
     _centerV.copy(intro.focus).project(renderCamera)
     if (_centerV.z > 1) return // behind the camera
-    renderCamera.projectionMatrix.elements[8] +=
-        _centerV.x * PORTRAIT_FIT.center
+    const m = renderCamera.projectionMatrix.elements
+    m[8] += _centerV.x * PORTRAIT_FIT.center
+    for (const name in PHONE_SHOT) {
+        const w = cameraWeight(name)
+        if (w <= 0) continue
+        const shot = PHONE_SHOT[name]
+        const z = 1 + ((shot.zoom || 1) - 1) * w
+        m[0] *= z
+        m[5] *= z
+        m[9] += (shot.down || 0) * w // + moves the picture down
+    }
     renderCamera.projectionMatrixInverse
         .copy(renderCamera.projectionMatrix)
         .invert()
