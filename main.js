@@ -1675,26 +1675,34 @@ function centerOnPortrait() {
    TEXT CLEAR  (make room for text over the model)
    ---------------------------------------------------------
    A Framer section can ask the 3D to step out of the way of
-   its text:  daud3d:clear {amount 0–1}
-   The "What the f*ck is DAUD?" section sends it on phones
-   while it's pinned, with its lines in the top of the screen.
-   The shot slides down (a lens shift, so the perspective
-   doesn't change) and pulls back a touch, leaving white
-   space at the top for the text, like the How to join view.
-   Some cameras also slide sideways (TEXT_CLEAR.pan): the
-   How to join camera is framed on the shoulder, so it moves
-   left to bring the head into the shot.
-   Tune: TEXT_CLEAR below.  Debug in the URL: ?clear=1
+   its text:  daud3d:clear {amount 0–1, layout "phone"|"desktop"}
+   The "What the f*ck is DAUD?" section sends it while it's
+   pinned. Everything is a lens shift, so the perspective
+   doesn't change:
+   - phone: the lines sit in the top of the screen, so the
+     shot slides down and pulls back a touch. The How to join
+     camera also slides left to bring the head into the shot.
+   - desktop: the lines sit in the left half, so the shot
+     slides right (the back view most, the end shot a little).
+   Tune: TEXT_CLEAR below.
+   Debug in the URL: ?clear=1 (phone) or ?clear=1&layout=desktop
 ========================================================= */
 
+// shift:  how far the model slides down (0.5 = a quarter of the screen)
+// shrink: how much smaller it gets (0.12 = 12%)
+// pan:    per camera, how far the picture slides left (+) or right (−)
+//         (1 = half the screen width)
 const TEXT_CLEAR = {
-    shift: 0.55, // how far the model slides down (0.5 = a quarter of the screen)
-    shrink: 0.12, // how much smaller it gets (0.12 = 12%)
     speed: 5, // how fast it eases in and out
-    // per camera, how far the picture slides left (+) or right (-),
-    // in screen widths × 2 (1 = half the screen)
-    pan: {
-        Camera_Project: 1.1,
+    phone: {
+        shift: 0.55,
+        shrink: 0.12,
+        pan: { Camera_Project: 1.1 },
+    },
+    desktop: {
+        shift: 0.1,
+        shrink: 0.1,
+        pan: { Camera_About: -0.9, Camera_Project: -0.25 },
     },
 }
 
@@ -1710,11 +1718,13 @@ function cameraWeight(name) {
     return Math.min(1, w)
 }
 
-const textClear = { target: 0, value: 0 }
+const textClear = { target: 0, value: 0, layout: "phone" }
 
 {
-    const c = parseFloat(new URLSearchParams(location.search).get("clear"))
+    const q = new URLSearchParams(location.search)
+    const c = parseFloat(q.get("clear"))
     if (!isNaN(c)) textClear.target = textClear.value = c
+    if (q.get("layout") === "desktop") textClear.layout = "desktop"
 }
 
 window.addEventListener("message", (event) => {
@@ -1725,6 +1735,9 @@ window.addEventListener("message", (event) => {
         typeof data.amount === "number"
     ) {
         textClear.target = Math.max(0, Math.min(1, data.amount))
+        if (data.layout === "desktop" || data.layout === "phone") {
+            textClear.layout = data.layout
+        }
     }
 })
 
@@ -1735,14 +1748,15 @@ function applyTextClear(dt) {
         (1 - Math.exp(-TEXT_CLEAR.speed * dt))
     const a = smootherstep(textClear.value)
     if (a < 0.0005) return
+    const L = TEXT_CLEAR[textClear.layout] || TEXT_CLEAR.phone
     const m = renderCamera.projectionMatrix.elements
-    const s = 1 - TEXT_CLEAR.shrink * a
+    const s = 1 - L.shrink * a
     m[0] *= s
     m[5] *= s
-    m[9] += TEXT_CLEAR.shift * a // + moves the picture down
+    m[9] += L.shift * a // + moves the picture down
     let pan = 0
-    for (const name in TEXT_CLEAR.pan) {
-        pan += TEXT_CLEAR.pan[name] * cameraWeight(name)
+    for (const name in L.pan) {
+        pan += L.pan[name] * cameraWeight(name)
     }
     m[8] += pan * a // + moves the picture left
     renderCamera.projectionMatrixInverse.copy(renderCamera.projectionMatrix).invert()
