@@ -9,6 +9,14 @@ import { RectAreaLightUniformsLib } from "three/addons/lights/RectAreaLightUnifo
 
 const canvas = document.getElementById("heroCanvas")
 
+// Phones and tablets: render at up to 1.5x instead of 2x (about 45% fewer
+// pixels per frame, hard to see on a small screen, big win for battery/heat)
+const IS_TOUCH = window.matchMedia("(pointer: coarse)").matches
+const MAX_DPR = IS_TOUCH ? 1.5 : 2
+
+// Let the page scroll through the canvas on touch screens (iOS)
+canvas.style.touchAction = "pan-y"
+
 const renderer = new THREE.WebGLRenderer({
     canvas,
     alpha: true,
@@ -16,7 +24,7 @@ const renderer = new THREE.WebGLRenderer({
 })
 
 renderer.setPixelRatio(
-    Math.min(window.devicePixelRatio, 2)
+    Math.min(window.devicePixelRatio, MAX_DPR)
 )
 
 renderer.setSize(
@@ -526,8 +534,8 @@ if (window.parent === window) {
             e.clientX / window.innerWidth,
             e.clientY / window.innerHeight
         )
-    window.addEventListener("pointermove", onPointer)
-    window.addEventListener("pointerdown", onPointer)
+    window.addEventListener("pointermove", onPointer, { passive: true })
+    window.addEventListener("pointerdown", onPointer, { passive: true })
     document.addEventListener("pointerleave", clearHoverPointer)
 }
 
@@ -1972,7 +1980,7 @@ function handleResize() {
     renderer.setPixelRatio(
         Math.min(
             window.devicePixelRatio,
-            2
+            MAX_DPR
         )
     )
 
@@ -1998,7 +2006,26 @@ window.addEventListener(
 
 let lastFrameTime = performance.now()
 
+// Stop drawing while the tab is hidden; pick up again when it comes back
+let running = false
+
+function startLoop() {
+    if (running || document.hidden) return
+    running = true
+    lastFrameTime = performance.now()
+    requestAnimationFrame(animate)
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) startLoop()
+})
+
 function animate() {
+    if (document.hidden) {
+        running = false
+        return
+    }
+
     requestAnimationFrame(
         animate
     )
@@ -2055,4 +2082,5 @@ function animate() {
     renderFrame(dt)
 }
 
+running = true
 animate()
