@@ -1604,33 +1604,45 @@ loader.load(
    the screen is narrower than PORTRAIT_FIT.aspect, the camera
    is pulled straight back (same lens, so no fish-eye) to show
    more of the model, and the model is centred left/right.
-   Tune: PORTRAIT_FIT.aspect
+   Tune: PORTRAIT_FIT.aspect (every section after the hero)
+         PORTRAIT_FIT.heroAspect (the hero only)
      higher = smaller model, more room around it
      lower  = bigger model, more gets cut off
-   Debug in the URL: ?fit=0.8
+   The hero eases into the normal fit as you scroll to the
+   next section, so there's no jump.
+   Debug in the URL: ?fit=0.8  ?herofit=0.8
 ========================================================= */
 
 const PORTRAIT_FIT = {
     aspect: 0.62,
+    heroAspect: 0.74, // hero on phones: further out than the rest
     center: 1.0, // 1 = model centred left/right on phones, 0 = as framed in Blender
 }
 
 {
-    const f = parseFloat(
-        new URLSearchParams(location.search).get("fit")
-    )
+    const q = new URLSearchParams(location.search)
+    const f = parseFloat(q.get("fit"))
     if (!isNaN(f)) PORTRAIT_FIT.aspect = f
+    const h = parseFloat(q.get("herofit"))
+    if (!isNaN(h)) PORTRAIT_FIT.heroAspect = h
 }
 
 const _fwd = new THREE.Vector3()
 const _toFocus = new THREE.Vector3()
 
 // pull the camera back along its own view direction
-function portraitDolly() {
+// (shaped = camera progress, 0 at the hero → 1 at the next section)
+function portraitDolly(shaped = 1) {
     const aspect = renderCamera.aspect
-    if (aspect >= PORTRAIT_FIT.aspect) return
+    const heroMix = 1 - Math.max(0, Math.min(1, shaped))
+    const fit = THREE.MathUtils.lerp(
+        PORTRAIT_FIT.aspect,
+        PORTRAIT_FIT.heroAspect,
+        heroMix
+    )
+    if (aspect >= fit) return
     if (!intro.focus) return
-    const k = PORTRAIT_FIT.aspect / aspect
+    const k = fit / aspect
     _fwd.set(0, 0, -1).applyQuaternion(renderCamera.quaternion)
     _toFocus.copy(intro.focus).sub(renderCamera.position)
     const dist = _toFocus.dot(_fwd)
@@ -1657,6 +1669,58 @@ function centerOnPortrait() {
     renderCamera.projectionMatrixInverse
         .copy(renderCamera.projectionMatrix)
         .invert()
+}
+
+/* =========================================================
+   TEXT CLEAR  (make room for text over the model)
+   ---------------------------------------------------------
+   A Framer section can ask the 3D to step out of the way of
+   its text:  daud3d:clear {amount 0–1}
+   The "What the f*ck is DAUD?" section sends it on phones
+   while it's pinned, with its lines in the top of the screen.
+   The shot slides down (a lens shift, so the perspective
+   doesn't change) and pulls back a touch, leaving white
+   space at the top for the text, like the How to join view.
+   Tune: TEXT_CLEAR below.  Debug in the URL: ?clear=1
+========================================================= */
+
+const TEXT_CLEAR = {
+    shift: 0.55, // how far the model slides down (0.5 = a quarter of the screen)
+    shrink: 0.12, // how much smaller it gets (0.12 = 12%)
+    speed: 5, // how fast it eases in and out
+}
+
+const textClear = { target: 0, value: 0 }
+
+{
+    const c = parseFloat(new URLSearchParams(location.search).get("clear"))
+    if (!isNaN(c)) textClear.target = textClear.value = c
+}
+
+window.addEventListener("message", (event) => {
+    const data = event.data
+    if (
+        data &&
+        data.type === "daud3d:clear" &&
+        typeof data.amount === "number"
+    ) {
+        textClear.target = Math.max(0, Math.min(1, data.amount))
+    }
+})
+
+// runs every frame, after centerOnPortrait()
+function applyTextClear(dt) {
+    textClear.value +=
+        (textClear.target - textClear.value) *
+        (1 - Math.exp(-TEXT_CLEAR.speed * dt))
+    const a = smootherstep(textClear.value)
+    if (a < 0.0005) return
+    const m = renderCamera.projectionMatrix.elements
+    const s = 1 - TEXT_CLEAR.shrink * a
+    m[0] *= s
+    m[5] *= s
+    m[9] += TEXT_CLEAR.shift * a // + moves the picture down
+    renderCamera.projectionMatrixInverse.copy(renderCamera.projectionMatrix).invert()
 }
 
 /* =========================================================
@@ -1762,7 +1826,7 @@ function updateCamera(progress) {
     renderCamera.far = THREE.MathUtils.lerp(current.far, next.far, t)
 
     // phones: step back instead of cropping
-    portraitDolly()
+    portraitDolly(shaped)
 
     renderCamera.updateProjectionMatrix()
 }
@@ -1905,6 +1969,7 @@ function animate() {
     }
 
     centerOnPortrait()
+    applyTextClear(dt)
 
     /* ---------- hover tear + liquid ---------- */
     hover.dt = dt
